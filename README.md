@@ -258,3 +258,7 @@ xuper-tv-analyzer/
 ## Disclaimer
 
 This toolkit is provided strictly for **defensive cybersecurity research, privacy auditing, and educational analysis** of software on devices and networks you own or are authorized to test. Do not commit proprietary or copyrighted APK binaries to public repositories.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
