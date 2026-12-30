@@ -33,6 +33,10 @@ python analyze.py static --apk "binaries/target.apk"
 python analyze.py network --duration 30
 python analyze.py network --package com.android.mgstv --duration 30
 
+# Live Remote LAN Smart TV / Android TV Box capture (Wireless ADB + passive SSDP/mDNS)
+python analyze.py network --tv-ip 192.168.50.130 --duration 20
+python analyze.py all --tv-ip 192.168.50.130 --pull-apk --duration 20
+
 # Rebuild output/SECURITY_REPORT.md from output/static_analysis.json & output/network_analysis.json
 python analyze.py report
 ```

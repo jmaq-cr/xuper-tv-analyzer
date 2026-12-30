@@ -23,8 +23,10 @@ import json
 import os
 import pathlib
 import re
+import select
 import shutil
 import socket
+import struct
 import subprocess
 import time
 from collections import defaultdict
@@ -200,6 +202,234 @@ def connect_adb_device(adb_bin: str, candidate_ports: List[int]) -> Optional[str
     return None
 
 
+def validate_local_tv_ip(tv_ip: str) -> str:
+    """Ensures --tv-ip is strictly a private RFC1918 / link-local / ULA LAN address."""
+    cleaned = tv_ip.strip()
+    ip_obj = ipaddress.ip_address(cleaned)
+    if not (ip_obj.is_private or ip_obj.is_link_local):
+        raise ValueError(
+            f"Refusing non-private IP '{cleaned}': --tv-ip only supports devices on your private local network."
+        )
+    return str(ip_obj)
+
+
+def passive_lan_multicast_listen(tv_ip: str, listen_sec: int = 5) -> Dict[str, Any]:
+    """
+    Passively listens on standard LAN multicast groups (SSDP/UPnP 239.255.255.250:1900
+    and mDNS 224.0.0.251:5353) without transmitting packets, recording any UPnP port-forward
+    discovery or mDNS/Wireless-ADB announcements originating from `tv_ip`.
+    """
+    ssdp_events: List[str] = []
+    mdns_hints: List[str] = []
+    discovered_adb_ports: List[int] = []
+    sockets_to_close: List[socket.socket] = []
+
+    for mcast_grp, mcast_port in (("239.255.255.250", 1900), ("224.0.0.251", 5353)):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("", mcast_port))
+            mreq = struct.pack("4s4s", socket.inet_aton(mcast_grp), socket.inet_aton("0.0.0.0"))
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            s.setblocking(False)
+            sockets_to_close.append(s)
+        except OSError:
+            continue
+
+    deadline = time.time() + max(2, listen_sec)
+    while time.time() < deadline and sockets_to_close:
+        readable, _, _ = select.select(sockets_to_close, [], [], 0.5)
+        for rs in readable:
+            try:
+                data, (src_ip, src_port) = rs.recvfrom(4096)
+            except OSError:
+                continue
+            if src_ip != tv_ip:
+                continue
+            local_p = rs.getsockname()[1]
+            if local_p == 1900:
+                snippet = data.decode("utf-8", "replace").strip().replace("\r\n", " | ")[:240]
+                if snippet not in ssdp_events:
+                    ssdp_events.append(snippet)
+            elif local_p == 5353:
+                ascii_tokens = [x.decode("ascii", "replace") for x in re.findall(rb"[\x20-\x7e]{4,}", data)]
+                joined = " ".join(ascii_tokens)[:240]
+                if joined and joined not in mdns_hints:
+                    mdns_hints.append(joined)
+                # If _adb-tls-connect or _adb._tcp SRV record present, extract port candidates
+                if b"_adb" in data:
+                    for idx in range(len(data) - 2):
+                        cand = struct.unpack_from(">H", data, idx)[0]
+                        if 30000 <= cand <= 49151 and cand not in discovered_adb_ports:
+                            discovered_adb_ports.append(cand)
+
+    for s in sockets_to_close:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+    return {
+        "ssdp_upnp_packets_from_tv": ssdp_events[:20],
+        "mdns_announcements_from_tv": mdns_hints[:20],
+        "mdns_candidate_adb_ports": discovered_adb_ports[:5],
+    }
+
+
+def probe_remote_tv_lan(tv_ip: str, adb_port: int, multicast_sec: int = 4) -> Dict[str, Any]:
+    """Checks ICMP/ARP reachability, ADB TCP port state, and passive multicast traffic for a LAN TV."""
+    ping_reachable = False
+    try:
+        proc = subprocess.run(
+            ["ping", "-n" if os.name == "nt" else "-c", "1", "-w", "1200", tv_ip],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=4,
+        )
+        ping_reachable = proc.returncode == 0 and ("ttl=" in proc.stdout.lower())
+    except Exception:
+        pass
+
+    arp_mac: Optional[str] = None
+    try:
+        arp_proc = subprocess.run(
+            ["arp", "-a", tv_ip],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=4,
+        )
+        m_mac = re.search(r"([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}", arp_proc.stdout)
+        if m_mac:
+            arp_mac = m_mac.group(0).lower().replace("-", ":")
+    except Exception:
+        pass
+
+    adb_tcp_open = False
+    try:
+        with socket.create_connection((tv_ip, adb_port), timeout=2.0):
+            adb_tcp_open = True
+    except OSError:
+        adb_tcp_open = False
+
+    mcast = passive_lan_multicast_listen(tv_ip, listen_sec=multicast_sec)
+
+    return {
+        "tv_ip": tv_ip,
+        "adb_port_checked": adb_port,
+        "ping_reachable": ping_reachable,
+        "arp_mac_address": arp_mac,
+        "adb_tcp_port_open": adb_tcp_open,
+        "passive_multicast": mcast,
+    }
+
+
+def pair_remote_tv_adb(
+    adb_bin: str,
+    tv_ip: str,
+    pair_port: int,
+    pair_code: str,
+) -> Tuple[bool, str]:
+    """Pairs with an Android 11+ Google TV / Android TV Wireless Debugging pairing port & 6-digit code."""
+    valid_ip = validate_local_tv_ip(tv_ip)
+    target = f"{valid_ip}:{pair_port}"
+    rc, out, err = run_adb_cmd(adb_bin, ["pair", target, pair_code.strip()], timeout=15)
+    combined = f"{out} {err}".strip()
+    ok = rc == 0 and ("successfully paired" in combined.lower())
+    return ok, combined
+
+
+def connect_remote_tv_adb(
+    adb_bin: str,
+    tv_ip: str,
+    adb_port: int = 5555,
+    wait_for_auth_sec: int = 14,
+) -> Tuple[Optional[str], str, str]:
+    """
+    Connects to an Android TV / TV Box over official Wireless ADB (`tv_ip:adb_port`).
+    Returns (serial_if_authorized, status_code, detail_message).
+    """
+    target = f"{tv_ip}:{adb_port}"
+    _, out_conn, err_conn = run_adb_cmd(adb_bin, ["connect", target], timeout=10)
+    combined = f"{out_conn} {err_conn}".strip()
+    connected_msg = "connected to" in combined.lower() or "already connected" in combined.lower()
+
+    deadline = time.time() + max(2, wait_for_auth_sec)
+    saw_unauthorized = False
+    saw_offline = False
+    while time.time() < deadline:
+        rc, dev_out, _ = run_adb_cmd(adb_bin, ["devices"], timeout=5)
+        if rc == 0:
+            for line in dev_out.splitlines()[1:]:
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0] == target:
+                    if parts[1] == "device":
+                        return target, "authorized", f"Connected and authorized on {target}"
+                    if parts[1] == "unauthorized":
+                        saw_unauthorized = True
+                        break
+                    if parts[1] == "offline":
+                        saw_offline = True
+                        break
+        if not (saw_unauthorized or saw_offline or connected_msg):
+            break
+        time.sleep(2)
+
+    if saw_unauthorized:
+        return (
+            None,
+            "unauthorized",
+            f"ADB connected to {target}, but waiting for on-screen TV authorization ('Allow USB/Network debugging?'). "
+            "Accept the prompt on your TV remote and re-run.",
+        )
+
+    if saw_offline:
+        return (
+            None,
+            "offline",
+            f"ADB connected to {target}, but device remained offline. Toggle Network/USB Debugging off and back on.",
+        )
+
+    return (
+        None,
+        "unreachable_or_disabled",
+        f"Could not establish Wireless ADB to {target} ({combined or 'connection refused/timed out'}). "
+        "Enable Developer Options -> USB/Network Debugging (or Wireless Debugging -> use --adb-port <PORT>) on the TV.",
+    )
+
+
+def pull_apk_from_device(
+    adb_bin: str,
+    serial: str,
+    package_name: str,
+    dest_dir: str = "binaries",
+) -> Optional[pathlib.Path]:
+    """Pulls the installed base.apk for `package_name` from an ADB-connected TV/emulator into `binaries/`."""
+    rc, out, _ = run_adb_cmd(adb_bin, ["-s", serial, "shell", f"pm path {package_name}"], timeout=10)
+    if rc != 0 or "package:" not in out:
+        return None
+    remote_apk = None
+    for ln in out.splitlines():
+        ln = ln.strip()
+        if ln.startswith("package:"):
+            cand = ln.split("package:", 1)[1].strip()
+            remote_apk = cand
+            if cand.endswith("base.apk"):
+                break
+    if not remote_apk:
+        return None
+
+    dest_folder = pathlib.Path(dest_dir)
+    dest_folder.mkdir(parents=True, exist_ok=True)
+    safe_serial = re.sub(r"[^A-Za-z0-9._-]", "_", serial)
+    local_target = dest_folder / f"pulled_{package_name}_{safe_serial}.apk"
+    rc_pull, _, _ = run_adb_cmd(adb_bin, ["-s", serial, "pull", remote_apk, str(local_target)], timeout=60)
+    if rc_pull == 0 and local_target.is_file():
+        return local_target
+    return None
+
+
 def decode_proc_net_addr(hex_ip_port: str, is_ipv6: bool = False) -> Tuple[str, int]:
     """Decodes /proc/net/{tcp,udp,tcp6,udp6} little-endian hex IP:PORT entries."""
     ip_hex, port_hex = hex_ip_port.split(":")
@@ -347,14 +577,65 @@ def collect_guest_adb_telemetry(
         _, out, _ = run_adb_cmd(adb_bin, ["-s", serial, "shell", cmd], timeout=timeout)
         return out
 
-    # 1. Package UID & Granted Permissions
+    # 0. Device & Firmware Security Profile (crucial for auditing Android TVs & TV Boxes)
+    device_profile = {
+        "manufacturer": shell("getprop ro.product.manufacturer").strip(),
+        "model": shell("getprop ro.product.model").strip(),
+        "device": shell("getprop ro.product.device").strip(),
+        "android_version": shell("getprop ro.build.version.release").strip(),
+        "sdk_int": shell("getprop ro.build.version.sdk").strip(),
+        "security_patch": shell("getprop ro.build.version.security_patch").strip(),
+        "build_tags": shell("getprop ro.build.tags").strip(),
+        "selinux_mode": shell("getenforce").strip(),
+    }
+
+    # 1. Package UID, Installed APK Hash & Granted Permissions / AppOps
     dumpsys_pkg = shell(f"dumpsys package {package_name}")
     uid: Optional[int] = None
     m_uid = re.search(r"userId=(\d+)", dumpsys_pkg)
     if m_uid:
         uid = int(m_uid.group(1))
 
+    m_vname = re.search(r"versionName=([^\s]+)", dumpsys_pkg)
+    installed_version = m_vname.group(1) if m_vname else None
+
+    pm_path_out = shell(f"pm path {package_name}")
+    installed_apk_path: Optional[str] = None
+    installed_apk_sha256: Optional[str] = None
+    for ln in pm_path_out.splitlines():
+        if ln.strip().startswith("package:"):
+            installed_apk_path = ln.strip().split("package:", 1)[1].strip()
+            if installed_apk_path.endswith("base.apk"):
+                break
+    if installed_apk_path:
+        sha_out = shell(f"sha256sum '{installed_apk_path}' 2>/dev/null", timeout=15).strip()
+        if sha_out and re.match(r"^[0-9a-fA-F]{64}\b", sha_out):
+            installed_apk_sha256 = sha_out.split()[0].lower()
+
+    appops_out = shell(f"cmd appops get {package_name} 2>/dev/null")
+    appops_flags = [
+        ln.strip()
+        for ln in appops_out.splitlines()
+        if any(k in ln for k in ("REQUEST_INSTALL_PACKAGES", "SYSTEM_ALERT_WINDOW", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE", "GET_USAGE_STATS"))
+    ]
+
     granted_perms = sorted(set(re.findall(r"([a-zA-Z0-9._]+):\s+granted=true", dumpsys_pkg)))
+
+    # Helper to sample live interface rx/tx byte counters (wlan0 / eth0) for real-time upload/download throughput
+    def read_iface_bytes() -> Dict[str, Dict[str, int]]:
+        stats: Dict[str, Dict[str, int]] = {}
+        raw_if = shell(
+            "for f in /sys/class/net/wlan0 /sys/class/net/eth0; do "
+            "if [ -d $f ]; then echo $(basename $f) $(cat $f/statistics/rx_bytes 2>/dev/null) $(cat $f/statistics/tx_bytes 2>/dev/null); fi; done"
+        )
+        for ln in raw_if.splitlines():
+            parts = ln.split()
+            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                stats[parts[0]] = {"rx_bytes": int(parts[1]), "tx_bytes": int(parts[2])}
+        return stats
+
+    iface_t0 = read_iface_bytes()
+    t0_ts = time.time()
 
     # 2. Running Processes of com.android.mgstv (ps -A + Android 10+ hidepid=2 fallback via dumpsys activity)
     ps_out = shell("ps -A || ps")
@@ -529,6 +810,29 @@ def collect_guest_adb_telemetry(
             })
 
     # 3b. Per-UID Network Byte/Packet Accounting via dumpsys netstats detail (works without root on Android 11+)
+    shell("cmd netstats poll 2>/dev/null")
+    iface_t1 = read_iface_bytes()
+    elapsed_window = max(0.5, time.time() - t0_ts)
+    live_interface_throughput: Dict[str, Any] = {}
+    for ifname, s1 in iface_t1.items():
+        if ifname in iface_t0:
+            drx = max(0, s1["rx_bytes"] - iface_t0[ifname]["rx_bytes"])
+            dtx = max(0, s1["tx_bytes"] - iface_t0[ifname]["tx_bytes"])
+            if drx > 0 or dtx > 0:
+                live_interface_throughput[ifname] = {
+                    "window_seconds": round(elapsed_window, 2),
+                    "rx_bytes_delta": drx,
+                    "tx_bytes_delta": dtx,
+                    "rx_kbps": round((drx * 8) / (elapsed_window * 1000), 1),
+                    "tx_kbps": round((dtx * 8) / (elapsed_window * 1000), 1),
+                    "tx_to_rx_ratio_pct": round((dtx / max(1, drx)) * 100, 1),
+                }
+
+    # Connectivity & DNS Server posture on the Android device
+    conn_dump = shell("dumpsys connectivity 2>/dev/null")
+    dns_servers_on_device = sorted(set(re.findall(r"DnsAddresses:\s*\[([^\]]+)\]", conn_dump)))
+    private_dns_mode = re.findall(r"PrivateDnsMode:\s*([A-Za-z0-9_]+)", conn_dump)
+
     uid_traffic_stats: Dict[str, int] = {"rx_bytes": 0, "rx_packets": 0, "tx_bytes": 0, "tx_packets": 0}
     if uid is not None:
         netstats_out = shell("dumpsys netstats detail")
@@ -547,9 +851,19 @@ def collect_guest_adb_telemetry(
 
     return {
         "adb_serial": serial,
+        "device_profile": device_profile,
         "package_name": package_name,
+        "installed_version": installed_version,
+        "installed_apk_path": installed_apk_path,
+        "installed_apk_sha256": installed_apk_sha256,
         "app_uid": uid,
+        "appops_special_access": appops_flags,
         "uid_cumulative_traffic": uid_traffic_stats,
+        "live_interface_throughput": live_interface_throughput,
+        "device_dns_configuration": {
+            "active_dns_lists": dns_servers_on_device[:5],
+            "private_dns_modes": sorted(set(private_dns_mode))[:5],
+        },
         "granted_permissions": granted_perms,
         "running_processes": app_processes,
         "guest_uid_sockets": list(observed_guest_sockets.values()),
@@ -633,13 +947,72 @@ def monitor_host_bluestacks_connections(
 def run_network_analysis(
     package_name: str = "com.android.mgstv",
     duration_sec: int = 16,
+    tv_ip: Optional[str] = None,
+    adb_port: int = 5555,
 ) -> Dict[str, Any]:
-    """Runs complete live BlueStacks 5 host + Android guest network & runtime telemetry capture."""
+    """
+    Runs live network & runtime telemetry capture against either:
+    - A remote Android TV / Smart TV Box on the local LAN (`tv_ip` provided), or
+    - A local BlueStacks 5 emulator (`tv_ip` omitted).
+    """
     started_at = datetime.now(timezone.utc).isoformat()
-    bs_discovery = discover_bluestacks_processes_and_ports()
     adb_bin = find_adb()
 
-    adb_serial: Optional[str] = None
+    if tv_ip:
+        validated_ip = validate_local_tv_ip(tv_ip)
+        lan_probe = probe_remote_tv_lan(
+            validated_ip,
+            adb_port=adb_port,
+            multicast_sec=min(6, max(3, duration_sec // 3)),
+        )
+        effective_port = adb_port
+        if not lan_probe["adb_tcp_port_open"] and lan_probe["passive_multicast"]["mdns_candidate_adb_ports"]:
+            effective_port = lan_probe["passive_multicast"]["mdns_candidate_adb_ports"][0]
+
+        adb_serial: Optional[str] = None
+        adb_status = "adb_not_found"
+        adb_message = "No ADB binary found on host."
+        if adb_bin:
+            adb_serial, adb_status, adb_message = connect_remote_tv_adb(
+                adb_bin=adb_bin,
+                tv_ip=validated_ip,
+                adb_port=effective_port,
+            )
+
+        guest_telemetry: Optional[Dict[str, Any]] = None
+        if adb_bin and adb_serial:
+            guest_telemetry = collect_guest_adb_telemetry(
+                adb_bin=adb_bin,
+                serial=adb_serial,
+                package_name=package_name,
+                duration_sec=max(6, duration_sec),
+            )
+            guest_ips = {
+                s["remote_ip"]
+                for s in guest_telemetry.get("guest_uid_sockets", [])
+                if s.get("remote_ip") and s.get("remote_port", 0) > 0
+            }
+            rdns_map = batch_reverse_dns(guest_ips, max_ips=40)
+            for s in guest_telemetry.get("guest_uid_sockets", []):
+                s["reverse_dns"] = rdns_map.get(s["remote_ip"])
+
+        return {
+            "target_mode": "remote_lan_tv",
+            "capture_started_utc": started_at,
+            "capture_finished_utc": datetime.now(timezone.utc).isoformat(),
+            "duration_seconds": duration_sec,
+            "adb_binary": adb_bin,
+            "adb_connected": adb_serial is not None,
+            "adb_status": adb_status,
+            "adb_status_detail": adb_message,
+            "remote_tv_lan_probe": lan_probe,
+            "bluestacks_discovery": {"processes": [], "player_pids": []},
+            "guest_telemetry": guest_telemetry,
+            "host_bluestacks_flows": [],
+        }
+
+    bs_discovery = discover_bluestacks_processes_and_ports()
+    adb_serial = None
     if adb_bin:
         adb_serial = connect_adb_device(adb_bin, bs_discovery["candidate_adb_ports"])
 
@@ -647,7 +1020,7 @@ def run_network_analysis(
     guest_duration = max(6, duration_sec // 2)
     host_duration = max(6, duration_sec - guest_duration)
 
-    guest_telemetry: Optional[Dict[str, Any]] = None
+    guest_telemetry = None
     if adb_bin and adb_serial:
         guest_telemetry = collect_guest_adb_telemetry(
             adb_bin=adb_bin,
@@ -655,7 +1028,6 @@ def run_network_analysis(
             package_name=package_name,
             duration_sec=guest_duration,
         )
-        # Enrich guest remote IPs with reverse DNS
         guest_ips = {
             s["remote_ip"]
             for s in guest_telemetry.get("guest_uid_sockets", [])
@@ -671,11 +1043,13 @@ def run_network_analysis(
     )
 
     return {
+        "target_mode": "bluestacks_local",
         "capture_started_utc": started_at,
         "capture_finished_utc": datetime.now(timezone.utc).isoformat(),
         "duration_seconds": duration_sec,
         "adb_binary": adb_bin,
         "adb_connected": adb_serial is not None,
+        "adb_status": "authorized" if adb_serial else "not_connected",
         "bluestacks_discovery": bs_discovery,
         "guest_telemetry": guest_telemetry,
         "host_bluestacks_flows": host_flows,

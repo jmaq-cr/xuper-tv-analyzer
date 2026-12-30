@@ -108,7 +108,31 @@ To capture real-time network flows, P2P UDP socket swarms, DoH connections, and 
 
 ---
 
-### 4. Scenario C — Run the Complete Pipeline (Static + Live Network + Report)
+### 4. Scenario C — Analyze a Smart TV / Android TV Box on Your Local Wi-Fi Network (`--tv-ip`)
+
+You can audit an Android TV, Google TV, Fire TV, or Android TV Box running the app on your local network by providing its private LAN IP address:
+
+1. **Enable ADB / Network Debugging on the TV** *(required for deep per-app upload/download metrics, process inspection, and on-TV APK hash verification)*:
+   - On the TV, open **Settings → Device Preferences (or System) → About**, scroll to **Build**, and press **OK** 7 times on your remote until *Developer mode* is enabled.
+   - Go back to **Developer Options** and turn **ON** **USB Debugging** / **Network Debugging** (or **Wireless Debugging** on Android 11+ Google TV—note the `IP:PORT` shown on screen).
+2. **Run the analyzer pointing to your TV's IP** (and click **"Allow"** on your TV screen when the ADB authorization prompt appears):
+   ```powershell
+   # Standard Android TV / TV Box (default ADB port 5555)
+   python analyze.py network --tv-ip 192.168.50.130 --duration 20
+
+   # Android 11+ Google TV / Wireless Debugging with a dynamic port shown on TV screen
+   python analyze.py network --tv-ip 192.168.50.130 --adb-port 39123 --duration 20
+
+   # Pull the installed APK straight from the TV into binaries/ + run full static + live network + report!
+   python analyze.py all --tv-ip 192.168.50.130 --pull-apk --duration 20
+   ```
+3. **Security Hygiene After Auditing:** Turn **OFF** *Network/Wireless Debugging* in the TV's Developer Options once your audit is finished so port `5555` is not left exposed on your LAN.
+
+> **How Switched Wi-Fi LAN Visibility Works:** On a standard home Wi-Fi network, your router sends unicast internet packets directly to the TV (`192.168.50.130`) rather than copying every packet to your PC. Using `--tv-ip` solves this safely (without ARP spoofing) by querying the TV's own Android kernel via **Wireless ADB** (recovering exact per-app `RX`/`TX` upload ratios, live `wlan0`/`eth0` bitrates, installed APK `SHA-256` verification, `test-keys` firmware posture, `appops`, and sockets) while **passively** listening on LAN multicast (`239.255.255.250:1900` SSDP/UPnP and `224.0.0.251:5353` mDNS) for router port-forwarding attempts. If you *also* want full external destination IP/packet visibility for an unrooted Android 10+ TV without BlueStacks, temporarily connect the TV to **Windows Mobile Hotspot** on your PC so your PC acts as the TV's gateway.
+
+---
+
+### 5. Scenario D — Run the Complete Pipeline (Static + Live BlueStacks + Report)
 
 With the `.apk` in `binaries/` and the app running in BlueStacks 5, run everything in a single command:
 
@@ -126,7 +150,8 @@ This automatically:
 ## CLI Reference
 
 ```text
-usage: analyze.py [-h] [--apk APK] [--package PACKAGE] [--duration DURATION]
+usage: analyze.py [-h] [--apk APK] [--package PACKAGE] [--tv-ip TV_IP]
+                  [--adb-port ADB_PORT] [--pull-apk] [--duration DURATION]
                   [--output-dir OUTPUT_DIR]
                   [{all,static,network,report}]
 ```
@@ -135,8 +160,13 @@ usage: analyze.py [-h] [--apk APK] [--package PACKAGE] [--duration DURATION]
 | :--- | :--- | :--- |
 | `mode` | `all` | Pipeline stage to run: `all`, `static`, `network`, or `report`. |
 | `--apk <path>` | Auto-detect in `binaries/` | Path to the target `.apk` file. |
-| `--package <name>` | Manifest package or `com.android.mgstv` | Android package name to inspect inside BlueStacks via ADB. |
-| `--duration <sec>` | `16` | Duration (in seconds) to sample live guest and host network sockets. |
+| `--package <name>` | Manifest package or `com.android.mgstv` | Android package name to inspect via ADB. |
+| `--tv-ip <ip>` | `None` (uses local BlueStacks) | Private local LAN IP of an Android TV / Smart TV Box (e.g., `192.168.50.130`). |
+| `--adb-port <port>` | `5555` | Wireless ADB TCP port on the target TV (use custom port for Android 11+ Wireless Debugging). |
+| `--pair-port <port>` | `None` | Optional Android 11+ Wireless Debugging pairing port (used with `--pair-code`). |
+| `--pair-code <code>` | `None` | Optional 6-digit pairing code for Android 11+ Google TV Wireless Debugging. |
+| `--pull-apk` | `False` | Pull the installed `base.apk` directly from the ADB-connected TV/emulator into `binaries/`. |
+| `--duration <sec>` | `16` | Duration (in seconds) to sample live guest, LAN multicast, or host network sockets. |
 | `--output-dir <dir>` | `output` | Directory where JSON telemetry and `SECURITY_REPORT.md` are saved. |
 
 ### Custom Tool Paths (Environment Variables)
@@ -170,6 +200,9 @@ Open this repository in your AI assistant, drop an `.apk` into `binaries/` (and 
 - **Live BlueStacks Traffic Check:**
   > *"Monitor my running Xuper TV session on BlueStacks for 30 seconds and check how much data it is uploading and whether it bypasses DNS."*  
   *(In Claude Code: `/project:analyze-network --duration 30`)*
+- **Live Smart TV / Android TV Audit over Local Wi-Fi:**
+  > *"Analyze my TV running Xuper TV at 192.168.50.130 on my local network, verify if the installed APK matches our static sample, and check its upload ratio."*  
+  *(In Claude Code: `/project:analyze-network --tv-ip 192.168.50.130 --duration 20`)*
 - **Non-Technical / Family-Friendly Decision Guide (Any Language):**
   > *"Based on the analysis findings, create a non-technical report in Spanish explaining what is compromised and helping a regular user decide whether to uninstall the app or keep it isolated."*  
   *(In Claude Code: `/project:non-technical-report spanish`)*

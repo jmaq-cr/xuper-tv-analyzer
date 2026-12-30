@@ -189,12 +189,43 @@ def generate_markdown_report(
     lines.append("")
 
     # Live Network & Runtime Telemetry
-    lines.append("## 6. Live Runtime & Network Traffic Analysis (BlueStacks 5)")
+    target_mode = network_data.get("target_mode", "bluestacks_local")
+    mode_title = "Remote LAN Smart TV / Android TV" if target_mode == "remote_lan_tv" else "BlueStacks 5 Emulator"
+    lines.append(f"## 6. Live Runtime & Network Traffic Analysis ({mode_title})")
     lines.append("")
     lines.append(f"- **Capture Window:** `{network_data.get('capture_started_utc')}` -> `{network_data.get('capture_finished_utc')}` (`{network_data.get('duration_seconds')}s`)")
-    lines.append(f"- **BlueStacks Host Processes:** `{json.dumps(network_data.get('bluestacks_discovery', {}).get('processes', []))}`")
-    lines.append(f"- **ADB Guest Bridge Connected:** `{network_data.get('adb_connected')}` (`{guest.get('adb_serial', 'Not connected')}`)")
+    if target_mode == "remote_lan_tv":
+        lan_p = network_data.get("remote_tv_lan_probe") or {}
+        lines.append(
+            f"- **Remote TV LAN Target:** `{lan_p.get('tv_ip')}:{lan_p.get('adb_port_checked')}` "
+            f"(Ping Reachable: `{lan_p.get('ping_reachable')}`, ARP MAC: `{lan_p.get('arp_mac_address') or 'N/A'}`, "
+            f"ADB TCP Open: `{lan_p.get('adb_tcp_port_open')}`)"
+        )
+        lines.append(f"- **Wireless ADB Status:** `{network_data.get('adb_status')}` — {network_data.get('adb_status_detail', '')}")
+        mcast = lan_p.get("passive_multicast") or {}
+        if mcast.get("ssdp_upnp_packets_from_tv"):
+            lines.append(f"- **Live UPnP/SSDP Broadcasts Captured from TV:** `{json.dumps(mcast['ssdp_upnp_packets_from_tv'])}`")
+        if mcast.get("mdns_announcements_from_tv"):
+            lines.append(f"- **Live mDNS Announcements from TV:** `{json.dumps(mcast['mdns_announcements_from_tv'])}`")
+    else:
+        lines.append(f"- **BlueStacks Host Processes:** `{json.dumps(network_data.get('bluestacks_discovery', {}).get('processes', []))}`")
+        lines.append(f"- **ADB Guest Bridge Connected:** `{network_data.get('adb_connected')}` (`{guest.get('adb_serial', 'Not connected')}`)")
+
     if guest:
+        dev_prof = guest.get("device_profile") or {}
+        if dev_prof.get("model"):
+            lines.append(
+                f"- **Android Device Profile:** `{dev_prof.get('manufacturer')} {dev_prof.get('model')}` | "
+                f"Android `{dev_prof.get('android_version')}` (SDK `{dev_prof.get('sdk_int')}`, Patch `{dev_prof.get('security_patch')}`) | "
+                f"Build Tags: `{dev_prof.get('build_tags')}` | SELinux: `{dev_prof.get('selinux_mode')}`"
+            )
+        if guest.get("installed_apk_sha256"):
+            apk_match = guest["installed_apk_sha256"] == meta.get("sha256")
+            lines.append(
+                f"- **On-Device Installed APK Verification:** `v{guest.get('installed_version')}` | "
+                f"SHA-256: `{guest['installed_apk_sha256']}` "
+                f"({'MATCHES analyzed APK binary' if apk_match else 'DIFFERENT BUILD from analyzed static APK'})"
+            )
         lines.append(f"- **Target App Linux UID:** `{guest.get('app_uid')}`")
         lines.append(f"- **Active Xuper TV Processes:** `{', '.join(p['name'] + ' (PID ' + p['pid'] + ')' for p in guest.get('running_processes', [])) or 'None running'}`")
         ustats = guest.get("uid_cumulative_traffic") or {}
@@ -208,6 +239,10 @@ def generate_markdown_report(
                 f"Uploaded **`{tx_mb} MB`** (`{ustats['tx_packets']:,}` pkts) — "
                 f"**Upload-to-Download Ratio: `{ratio}%`** (normal streaming clients average 1%–2%, confirming active P2P/proxy upstream relay)"
             )
+        if guest.get("live_interface_throughput"):
+            lines.append(f"- **Real-Time Capture Window Interface Throughput:** `{json.dumps(guest['live_interface_throughput'])}`")
+        if guest.get("appops_special_access"):
+            lines.append(f"- **Special AppOps Modes on Device:** `{'; '.join(guest['appops_special_access'])}`")
         if guest.get("granted_permissions"):
             lines.append(f"- **Runtime Granted Permissions on Device:** `{', '.join(guest['granted_permissions'])}`")
     lines.append("")

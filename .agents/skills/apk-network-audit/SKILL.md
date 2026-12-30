@@ -33,18 +33,24 @@ Inspect `output/static_analysis.json` for:
 - **Manifest & Permissions (`classified_permissions`, `network_security_config`):** Check `REQUEST_INSTALL_PACKAGES`, `GET_TASKS`, `MOUNT_UNMOUNT_FILESYSTEMS`, storage flags, and `cleartext_traffic_permitted`.
 - **Distinguish Fact from Rumor:** Explicitly check whether `BIND_ACCESSIBILITY_SERVICE`, `READ_SMS`, `READ_CONTACTS`, `RECORD_AUDIO`, or `CAMERA` are absent so you do not overstate unverified malware claims.
 
-## Step 3: Execute Live BlueStacks 5 Network & Runtime Capture (Optional / When Emulator Is Running)
+## Step 3: Execute Live Network & Runtime Capture (BlueStacks 5 OR Remote LAN Smart TV)
 
 1. Determine the package name from `output/static_analysis.json` (`manifest.package`, default `com.android.mgstv`).
-2. Ensure the user has BlueStacks 5 open with the target application actively streaming video.
-3. Run the network capture (requires host process/socket visibility outside restricted sandboxes):
-   ```powershell
-   python analyze.py network --package <package_name> --duration 20
-   ```
-4. Inspect `output/network_analysis.json`:
-   - **If `adb_connected` is `false`:** Tell the user they can enable **BlueStacks 5 -> Settings -> Advanced -> Android Debug Bridge (ADB)** for per-UID kernel traffic stats, while noting any `host_bluestacks_flows` already captured from `HD-Player.exe`.
-   - **Check `uid_cumulative_traffic`:** Compare `tx_bytes` (uploaded) to `rx_bytes` (downloaded). Normal video streaming has a `1%–2%` TX/RX ratio; ratios above `10%–40%` confirm active upstream P2P/proxy relay.
-   - **Check `host_bluestacks_flows` & `guest_uid_sockets`:** Flag DoH DNS bypasses (`1.1.1.1`, `8.8.8.8`, `9.9.9.10`, `223.5.5.5:443`), cleartext HTTP (`port 80`), non-standard TCP control channels (e.g., high-port VPS connections), SSDP/UPnP (`239.255.255.250:1900`), and large clusters of `0.0.0.0` high-port UDP sockets.
+2. Choose target mode:
+   - **Local BlueStacks 5:**
+     ```powershell
+     python analyze.py network --package <package_name> --duration 20
+     ```
+   - **Remote Smart TV / Android TV Box on Local LAN (`--tv-ip`):**
+     ```powershell
+     python analyze.py network --tv-ip <PRIVATE_LAN_IP> --adb-port 5555 --package <package_name> --duration 20
+     ```
+     *(Never use ARP spoofing or offensive interception. `--tv-ip` validates RFC1918 private IPs, passively listens for UPnP/SSDP `239.255.255.250:1900` & mDNS `224.0.0.251:5353` broadcasts from the TV, and connects via official Wireless ADB. For Android 11+ Wireless Debugging pairing codes, pass `--pair-port <PORT> --pair-code <CODE>`. If `adb_status` is `unauthorized`, ask the user to press **Allow** on their TV screen; if `unreachable_or_disabled`, guide them to enable **Settings -> About -> Build (7x) -> Developer Options -> Network/Wireless Debugging**, and remind them to disable it after auditing. You can also pass `--pull-apk` with `all` to pull `base.apk` straight off the TV into `binaries/`.)*
+3. Inspect `output/network_analysis.json`:
+   - **If `adb_connected` is `false`:** For BlueStacks, tell the user to enable **BlueStacks 5 -> Settings -> Advanced -> Android Debug Bridge (ADB)** while noting any `host_bluestacks_flows` already captured from `HD-Player.exe`. For a remote TV, share the LAN probe (`ping_reachable`, `arp_mac_address`, `adb_tcp_port_open`) and `adb_status_detail`.
+   - **Check `uid_cumulative_traffic`:** Compare `tx_bytes` (uploaded) to `rx_bytes` (downloaded). Normal video streaming has a `1%–2%` TX/RX ratio; ratios above `10%–100%+` confirm active upstream P2P/proxy relay (note that outbound STUN/ICE UDP hole-punching continues seeding even when router UPnP is disabled).
+   - **Check `device_profile`, `installed_apk_sha256`, `appops_special_access` & `device_dns_configuration`:** Verify whether the on-device APK matches the static sample, whether `REQUEST_INSTALL_PACKAGES` is `allow`, and note outdated security patches or `test-keys` firmware.
+   - **Check `host_bluestacks_flows`, `guest_uid_sockets` & `logcat_relevant_events`:** Flag DoH DNS bypasses (`1.1.1.1`, `8.8.8.8`, `9.9.9.10`, `223.5.5.5:443`) bypassing local DNS/AdGuard, cleartext HTTP (`port 80`), non-standard TCP control channels (e.g., high-port VPS connections), exposed `0.0.0.0`/`::` LAN listeners, high-port UDP socket swarms, and `avc: denied` SELinux probing logs from `ranger`.
 
 ## Step 4: Generate Technical Security Report
 

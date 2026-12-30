@@ -13,7 +13,8 @@ Follow the project architecture, CLI commands, and git-hygiene rules in `AGENTS.
   - `python analyze.py report`
   - All file edits, Python syntax checks (`python -m py_compile`), and local `git` staging/commits
 - **Requires Host Network & Process Visibility (`BypassSandbox: true` when sandbox blocks host APIs):**
-  - `python analyze.py network` calls Windows IP Helper APIs (`psutil.net_connections` / `GetExtendedTcpTable` on `HD-Player.exe`), reads `C:\ProgramData\BlueStacks_nxt\bluestacks.conf`, and connects to the local BlueStacks ADB daemon (`127.0.0.1:5555` / `emulator-5554`).
+  - `python analyze.py network` (local BlueStacks 5) calls Windows IP Helper APIs (`psutil.net_connections` / `GetExtendedTcpTable` on `HD-Player.exe`), reads `C:\ProgramData\BlueStacks_nxt\bluestacks.conf`, and connects to the local BlueStacks ADB daemon (`127.0.0.1:5555` / `emulator-5554`).
+  - `python analyze.py network --tv-ip <LAN_IP>` (remote Android TV / TV Box) connects over Wireless ADB (`<LAN_IP>:<port>`), runs ICMP/ARP reachability probes, and passively listens for SSDP/mDNS multicast packets on the local LAN.
   - Keep `static` and `report` steps separate from `network` so only the live capture command runs outside the sandbox.
 
 ## Shell Compatibility on Windows
