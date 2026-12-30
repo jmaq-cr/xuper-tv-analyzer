@@ -148,6 +148,34 @@ $env:ADB_PATH  = "D:\CustomPath\HD-Adb.exe"
 
 ---
 
+## Using with AI Coding Assistants (Gemini, Antigravity, Claude Code, Cursor, Codex)
+
+This repository includes pre-configured agent instructions, progressive-disclosure skills, and slash commands so AI assistants can run static unpacking, monitor BlueStacks 5 traffic, interpret P2P/DoH/packer indicators, and generate technical or plain-language reports automatically:
+
+| AI Tool | Auto-Loaded Context & Skills |
+| :--- | :--- |
+| **Google Antigravity & Gemini CLI** | `GEMINI.md`, `AGENTS.md`, and `.agents/skills/*/SKILL.md` (`apk-network-audit`, `plain-language-report`) |
+| **Claude Code** | `CLAUDE.md` (imports `AGENTS.md`) + slash commands `/project:analyze-apk`, `/project:analyze-network`, `/project:non-technical-report` |
+| **Cursor, Codex, Copilot, Windsurf** | `AGENTS.md` and `.agents/skills/*/SKILL.md` |
+
+### Ready-to-Use Prompts
+
+Open this repository in your AI assistant, drop an `.apk` into `binaries/` (and optionally start the app in BlueStacks 5), then ask:
+
+- **Full Technical Audit (APK + Live BlueStacks):**
+  > *"Analyze the APK in `binaries/` and capture live network traffic from my running BlueStacks 5 instance for 30 seconds. Summarize confirmed security risks vs. rumors."*
+- **Static APK Audit Only:**
+  > *"Run a static security audit on `binaries/` and check if the APK uses commercial packers, hidden P2P/proxy libraries, or invasive permissions."*  
+  *(In Claude Code: `/project:analyze-apk`)*
+- **Live BlueStacks Traffic Check:**
+  > *"Monitor my running Xuper TV session on BlueStacks for 30 seconds and check how much data it is uploading and whether it bypasses DNS."*  
+  *(In Claude Code: `/project:analyze-network --duration 30`)*
+- **Non-Technical / Family-Friendly Decision Guide (Any Language):**
+  > *"Based on the analysis findings, create a non-technical report in Spanish explaining what is compromised and helping a regular user decide whether to uninstall the app or keep it isolated."*  
+  *(In Claude Code: `/project:non-technical-report spanish`)*
+
+---
+
 ## Output Files
 
 All generated artifacts are stored in `output/` (git-ignored by default):
@@ -165,6 +193,13 @@ xuper-tv-analyzer/
 ├── analyze.py                 # Unified CLI entrypoint with Rich terminal summary tables
 ├── requirements.txt           # Minimal Python dependencies (psutil, rich)
 ├── README.md                  # Setup and usage documentation
+├── AGENTS.md                  # Universal AI assistant instructions & safety rules
+├── GEMINI.md                  # Gemini CLI / Google Antigravity execution notes
+├── CLAUDE.md                  # Claude Code guide
+├── .agents/
+│   └── skills/                # Modular runbooks (apk-network-audit, plain-language-report)
+├── .claude/
+│   └── commands/              # Claude Code slash commands (/project:analyze-apk, etc.)
 ├── binaries/                  # [Git-ignored] Place target .apk files here
 ├── output/                    # [Git-ignored] Generated JSON telemetry & Markdown reports
 └── src/
